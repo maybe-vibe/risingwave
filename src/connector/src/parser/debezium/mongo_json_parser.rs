@@ -151,10 +151,10 @@ mod tests {
     use risingwave_common::array::Op;
     use risingwave_common::catalog::{ColumnDesc, ColumnId};
     use risingwave_common::row::Row;
-    use risingwave_common::types::{ScalarImpl, StructType, ToOwnedDatum};
+    use risingwave_common::types::{Datum, ListValue, ScalarImpl, StructType, ToOwnedDatum};
 
     use super::*;
-    use crate::parser::unified::debezium::{extract_bson_field, extract_bson_id};
+    use crate::parser::unified::debezium::extract_bson_id;
     use crate::parser::{MongoProperties, SourceStreamChunkBuilder};
     use crate::source::{ConnectorProperties, SourceCtrlOpts};
     fn generate_source_context_ref() -> Arc<SourceContext> {
@@ -188,46 +188,131 @@ mod tests {
         assert_eq!(a, Some(ScalarImpl::Utf8("5d505646cf6d4fe581014ab2".into())));
     }
 
-    #[test]
-    fn test_parse_bson_date() {
-        let data = r#"{"$date": {"$numberLong": "631152000000"}}"#;
-        let pld: serde_json::Value = serde_json::from_str(data).unwrap();
-        let a = extract_bson_field(&DataType::Date, &pld, None).unwrap();
-        assert_eq!(
-            a,
-            Some(ScalarImpl::Date(
-                chrono::NaiveDate::from_ymd_opt(1990, 1, 1).unwrap().into()
-            ))
-        );
+    async fn parse_strong_schema(
+        columns: &[(&str, DataType)],
+        key: Option<&str>,
+        after: Option<&str>,
+    ) -> Option<(Op, Vec<Datum>)> {
+        let columns = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (name, data_type))| {
+                let id = ColumnId::from(i as i32);
+                let mut desc = SourceColumnDesc::simple(*name, data_type.clone(), id);
+                desc.is_pk = *name == "_id";
+                desc
+            })
+            .collect::<Vec<_>>();
+        let op = if after.is_some() { "c" } else { "d" };
+        let key = key.map(|id| serde_json::json!({ "id": id }).to_string().into_bytes());
+        let payload = serde_json::json!({ "before": null, "after": after, "op": op });
 
-        let data = r#"{"$date": 631152000000}"#;
-        let pld: serde_json::Value = serde_json::from_str(data).unwrap();
-        let a = extract_bson_field(&DataType::Date, &pld, None).unwrap();
-        assert_eq!(
-            a,
-            Some(ScalarImpl::Date(
-                chrono::NaiveDate::from_ymd_opt(1990, 1, 1).unwrap().into()
-            ))
-        );
-
-        let data = r#"null"#;
-        let pld: serde_json::Value = serde_json::from_str(data).unwrap();
-        let a = extract_bson_field(&DataType::Date, &pld, None).unwrap();
-        assert_eq!(a, None);
+        let mut parser = DebeziumMongoJsonParser::new(
+            columns.clone(),
+            generate_source_context_ref(),
+            MongoProperties::new(true),
+        )
+        .unwrap();
+        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+        parser
+            .parse_inner(
+                key,
+                Some(payload.to_string().into_bytes()),
+                builder.row_writer(),
+            )
+            .await
+            .ok()?;
+        builder.finish_current_chunk();
+        let chunk = builder.consume_ready_chunks().next().unwrap();
+        let (op, row) = chunk.rows().next().unwrap();
+        Some((op, row.to_owned_row().into_inner().into_vec()))
     }
-    #[test]
-    fn test_parse_bson_timestamp() {
-        let data = r#"{"$timestamp": {"t": 1735689600, "i": 0}}"#;
-        let pld: serde_json::Value = serde_json::from_str(data).unwrap();
-        let a = extract_bson_field(&DataType::Timestamptz, &pld, None).unwrap();
+
+    #[tokio::test]
+    async fn test_strong_schema_extended_types() {
+        let (op, row) = parse_strong_schema(
+            &[
+                ("_id", DataType::Int32),
+                ("double", DataType::Float64),
+                ("inf", DataType::Float64),
+                ("bin", DataType::Bytea),
+                ("ints", DataType::Int32.list()),
+                ("absent", DataType::Varchar),
+                ("mismatched", DataType::Int32),
+            ],
+            None,
+            Some(
+                r#"{"_id": {"$numberInt": "1"},
+                    "double": {"$numberDouble": "2.5"},
+                    "inf": {"$numberDouble": "-Infinity"},
+                    "bin": {"$binary": {"base64": "3q2+7w==", "subType": "00"}},
+                    "ints": [{"$numberInt": "1"}, {"$numberInt": "2"}],
+                    "mismatched": "not a number"}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(op, Op::Insert);
         assert_eq!(
-            a,
-            Some(ScalarImpl::Timestamptz(
-                chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
-                    .unwrap()
-                    .into()
-            ))
+            row,
+            vec![
+                Some(ScalarImpl::Int32(1)),
+                Some(ScalarImpl::Float64(2.5.into())),
+                Some(ScalarImpl::Float64(f64::NEG_INFINITY.into())),
+                Some(ScalarImpl::Bytea(vec![0xde, 0xad, 0xbe, 0xef].into())),
+                Some(ScalarImpl::List(ListValue::from_iter([1, 2]))),
+                None,
+                None,
+            ]
         );
+    }
+
+    /// Debezium serializes keys in relaxed mode regardless of `json.serialization.mode`.
+    #[tokio::test]
+    async fn test_strong_schema_delete_matches_insert() {
+        for (id_type, relaxed_key, canonical_value) in [
+            (DataType::Int32, "1", r#"{"$numberInt": "1"}"#),
+            (DataType::Int64, "1", r#"{"$numberLong": "1"}"#),
+            (
+                DataType::Int64,
+                "22423434544",
+                r#"{"$numberLong": "22423434544"}"#,
+            ),
+            (DataType::Varchar, r#""a""#, r#""a""#),
+            (
+                DataType::Varchar,
+                r#"{"$oid": "65bc9fb6c485f419a7a877fe"}"#,
+                r#"{"$oid": "65bc9fb6c485f419a7a877fe"}"#,
+            ),
+            (DataType::Jsonb, "1", r#"{"$numberInt": "1"}"#),
+            (DataType::Jsonb, "2.0", r#"{"$numberDouble": "2.0"}"#),
+            (
+                DataType::Jsonb,
+                r#"{"$date": "2024-12-01T00:00:00Z"}"#,
+                r#"{"$date": {"$numberLong": "1733011200000"}}"#,
+            ),
+        ] {
+            let columns = [("_id", id_type)];
+            let after = format!(r#"{{"_id": {canonical_value}}}"#);
+            let (op, inserted) = parse_strong_schema(&columns, Some(relaxed_key), Some(&after))
+                .await
+                .unwrap();
+            assert_eq!(op, Op::Insert);
+            let (op, deleted) = parse_strong_schema(&columns, Some(relaxed_key), None)
+                .await
+                .unwrap();
+            assert_eq!(op, Op::Delete);
+            assert_eq!(inserted, deleted, "key: {relaxed_key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_strong_schema_rejects_invalid_id() {
+        for id in ["null", r#""a""#, r#"{"$numberInt": "a"}"#] {
+            let after = format!(r#"{{"_id": {id}}}"#);
+            let row = parse_strong_schema(&[("_id", DataType::Int32)], None, Some(&after)).await;
+            assert_eq!(row, None, "id: {id}");
+        }
     }
 
     #[tokio::test]
@@ -441,7 +526,7 @@ serde_json::json!({"_id": {"$numberLong": "1001"},"first_name": "Sally","last_na
  br#"
 {
   "before": null,
-  "after": "{\"_id\": {\"$numberLong\": \"1004\"}, \"rocket type\": \"Starblazer X-2000\", \"freezed at\": {\"$date\": 1733011200000 }, \"launch time\": {\"$timestamp\": {\"t\": 1735689600, \"i\": 0}}}",
+  "after": "{\"_id\": {\"$numberLong\": \"1004\"}, \"rocket type\": \"Starblazer X-2000\", \"freezed at\": {\"$date\": {\"$numberLong\": \"1733011200000\"}}, \"launch time\": {\"$timestamp\": {\"t\": 1735689600, \"i\": 0}}}",
   "source": {
     "version": "2.1.4.Final",
     "connector": "mongodb",
@@ -493,7 +578,7 @@ serde_json::json!({"_id": {"$numberLong": "1001"},"first_name": "Sally","last_na
   },
   "payload": {
     "before": null,
-    "after": "{\"_id\": {\"$numberLong\": \"1004\"}, \"rocket type\": \"Starblazer X-2000\", \"freezed at\": {\"$date\": 1733011200000 }, \"launch time\": {\"$timestamp\": {\"t\": 1735689600, \"i\": 0}}}",
+    "after": "{\"_id\": {\"$numberLong\": \"1004\"}, \"rocket type\": \"Starblazer X-2000\", \"freezed at\": {\"$date\": {\"$numberLong\": \"1733011200000\"}}, \"launch time\": {\"$timestamp\": {\"t\": 1735689600, \"i\": 0}}}",
     "source": {
       "version": "2.1.4.Final",
       "connector": "mongodb",
@@ -581,7 +666,7 @@ serde_json::json!({"_id": {"$numberLong": "1001"},"first_name": "Sally","last_na
             },
             "payload": {
                 "before": null,
-                "after": "{\"_id\": {\"$numberLong\": \"1004\"}, \"name\": \"John Doe\", \"age\": {\"$numberInt\": \"30\"}, \"birth_date\": {\"$date\": 631152000000 }, \"created_at\": {\"$timestamp\": {\"t\": 1735689600, \"i\": 0}}}",
+                "after": "{\"_id\": {\"$numberLong\": \"1004\"}, \"name\": \"John Doe\", \"age\": {\"$numberInt\": \"30\"}, \"birth_date\": {\"$date\": {\"$numberLong\": \"631152000000\"}}, \"created_at\": {\"$timestamp\": {\"t\": 1735689600, \"i\": 0}}}",
                 "source": {
                     "version": "2.1.4.Final",
                     "connector": "mongodb",
