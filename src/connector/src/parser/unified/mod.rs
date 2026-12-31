@@ -25,6 +25,7 @@ use self::json::JsonAccess;
 use crate::parser::unified::debezium::MongoJsonAccess;
 use crate::source::SourceColumnDesc;
 
+pub mod bson;
 pub mod bytes;
 pub mod debezium;
 pub mod json;
